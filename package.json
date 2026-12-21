@@ -1,6 +1,7 @@
 {
-  "name": "cordova-wheel-selector-plugin",
-  "version": "1.1.7",
+  "name": "epicollect5-wheel-selector",
+  "version": "1.2.0",
+  "private": true,
   "cordova": {
     "id": "cordova-wheel-selector-plugin",
     "platforms": [
@@ -8,10 +9,14 @@
       "ios"
     ]
   },
-  "description": "A native Android/iOS wheel selector plugin for Cordova or Ionic projects (pick numbers, strings, etc)",
-   "repository": {
+  "description": "Epicollect5-maintained native Android/iOS wheel selector for Cordova or Capacitor projects",
+  "repository": {
     "type": "git",
-    "url": "https://github.com/jasonmamy/cordova-wheel-selector-plugin"
+    "url": "https://github.com/epicollect5/epicollect5-wheel-selector.git"
+  },
+  "homepage": "https://github.com/epicollect5/epicollect5-wheel-selector#readme",
+  "bugs": {
+    "url": "https://github.com/epicollect5/epicollect5-wheel-selector/issues"
   },
   "keywords": [
     "picker",
@@ -20,8 +25,14 @@
     "wheelpicker",
     "ios",
     "android",
-    "wheelselector"
+    "wheelselector",
+    "capacitor",
+    "cordova"
   ],
-  "author": "Jason Amy",
+  "author": "Epicollect5 (fork of Jason Amy's cordova-wheel-selector-plugin)",
+  "contributors": [
+    "Jason Amy",
+    "CogniFit"
+  ],
   "license": "MIT"
 }

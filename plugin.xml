@@ -2,26 +2,13 @@
 
 <plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
     id="cordova-wheel-selector-plugin"
-    version="1.0.0">
-    <name>Cordova Wheel Selector Plugin</name>
-    <description>A simple wheel selector plugin</description>
+    version="1.2.0">
+    <name>Epicollect5 Wheel Selector</name>
+    <description>Epicollect5-maintained native Android/iOS wheel selector</description>
     <license>MIT</license>
-    <keywords></keywords>
-    <repo>https://github.com/driftyco/cordova-plugin-template.git</repo>
-    <issue>https://github.com/driftyco/cordova-plugin-template/issues</issue>
-
-
-<!--<platform name="browser">                                              -->
-<!--    <config-file target="config.xml" parent="/*">                      -->
-<!--        <feature name="MyCordovaPlugin">                               -->
-<!--            <param name="browser-package" value="MyCordovaPlugin" />   -->
-<!--        </feature>                                                     -->
-<!--    </config-file>                                                     -->
-<!--                                                                       -->
-<!--    <js-module src="src/browser/PluginProxy.js" name="MyCordovaPlugin">-->
-<!--        <runs />                                                       -->
-<!--    </js-module>                                                       -->
-<!--</platform>                                                            -->
+    <keywords>picker,numberpicker,stringpicker,wheelpicker,ios,android,wheelselector</keywords>
+    <repo>https://github.com/epicollect5/epicollect5-wheel-selector.git</repo>
+    <issue>https://github.com/epicollect5/epicollect5-wheel-selector/issues</issue>
 
     <!-- android -->
     <platform name="android">
