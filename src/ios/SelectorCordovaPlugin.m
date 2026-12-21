@@ -50,6 +50,30 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 
 @end
 
+// Watches the host view's size without drawing or intercepting touches. The
+// iPad popover content is laid out for one window size; when that size
+// changes (rotation, Split View, Slide Over) the picker is cancelled, as on
+// iPhone rotation. Same size-change detection as SelectorModalView.
+@interface SelectorResizeObserverView : UIView
+
+@property (nonatomic, copy) void (^onResize)(void);
+@property (nonatomic, assign) CGSize laidOutSize;
+
+@end
+
+@implementation SelectorResizeObserverView
+
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  CGSize size = self.bounds.size;
+  if (!CGSizeEqualToSize(self.laidOutSize, CGSizeZero) && !CGSizeEqualToSize(self.laidOutSize, size) && self.onResize) {
+    dispatch_async(dispatch_get_main_queue(), self.onResize);
+  }
+  self.laidOutSize = size;
+}
+
+@end
+
 @interface SelectorCordovaPlugin () <UIPopoverPresentationControllerDelegate, UIPickerViewDelegate, UIPickerViewDataSource>
 
 @property (nonatomic, copy) NSString* callbackId;
@@ -57,6 +81,7 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 @property (nonatomic, strong) UIPickerView *pickerView;
 @property (nonatomic, strong) UIViewController *popoverViewController;
 @property (nonatomic, strong) SelectorModalView *modalView;
+@property (nonatomic, strong) SelectorResizeObserverView *resizeObserverView;
 @property (nonatomic, strong) NSArray *items;
 @property (nonatomic, strong) NSMutableDictionary *itemsSelectedIndexes;
 @property (nonatomic, assign) UIUserInterfaceStyle forcedInterfaceStyle;
@@ -381,6 +406,19 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 
   self.popoverViewController = popoverContent;
   [self.viewController presentViewController:popoverContent animated:YES completion:nil];
+
+  // Cancel the popover if the window changes size while it is open: the
+  // content is laid out for the size it opened with.
+  SelectorResizeObserverView *observer = [[SelectorResizeObserverView alloc] initWithFrame:self.viewController.view.bounds];
+  observer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  observer.userInteractionEnabled = NO;
+  __weak SelectorCordovaPlugin *weakSelf = self;
+  __weak SelectorResizeObserverView *weakObserver = observer;
+  observer.onResize = ^{
+    [weakSelf didResizeHostView:weakObserver];
+  };
+  _resizeObserverView = observer;
+  [self.viewController.view addSubview:observer];
 }
 
 - (CGRect)popoverSourceRectInView:(UIView *)view {
@@ -397,6 +435,17 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   }
 
   [self dismissModalView:modalView animated:YES];
+  [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
+}
+
+// The window changed size (rotation, Split View, Slide Over) while the
+// popover was showing: cancel it, as it is laid out for the old size.
+- (void)didResizeHostView:(SelectorResizeObserverView *)observerView {
+  if (observerView == nil || observerView != _resizeObserverView || _callbackId == nil) {
+    return;
+  }
+
+  [self dismissPopoverViewController:_popoverViewController animated:YES];
   [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
@@ -426,6 +475,7 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 // dismissible and has no gesture.
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
   _popoverViewController = nil;
+  [self stopWatchingHostViewResize];
   [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
@@ -444,7 +494,13 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   [popoverViewController dismissViewControllerAnimated:animated completion:nil];
   if (popoverViewController == _popoverViewController) {
     _popoverViewController = nil;
+    [self stopWatchingHostViewResize];
   }
+}
+
+- (void)stopWatchingHostViewResize {
+  [_resizeObserverView removeFromSuperview];
+  _resizeObserverView = nil;
 }
 
 - (void)dismissModalView:(UIView *)modalView animated:(BOOL)animated {
@@ -509,12 +565,8 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 #pragma mark - Utilities
 
 - (CGSize)viewSize {
-  if (IS_IPAD) {
-    return CGSizeMake(500, 320);
-  }
-
-  // The controller's view fills the app's window. Capacitor 9 sets it to the
-  // WKWebView itself.
+  // The controller's view fills the app's window, including Split View and
+  // Slide Over. Capacitor 9 sets it to the WKWebView itself.
   CGSize size = self.viewController.view.bounds.size;
   if (size.width <= 0 || size.height <= 0) {
     UIWindow *window = self.viewController.view.window;
@@ -524,6 +576,12 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   }
   if (size.width <= 0 || size.height <= 0) {
     size = [[UIScreen mainScreen] bounds].size;
+  }
+  if (IS_IPAD) {
+    // Cap the popover at its usual 500x320 on full-screen iPads, but follow
+    // the window on narrow Split View / Slide Over screens (minus a margin)
+    // instead of opening a clipped 500pt content.
+    return CGSizeMake(MIN(500, size.width - 32), MIN(320, size.height));
   }
   return size;
 }
