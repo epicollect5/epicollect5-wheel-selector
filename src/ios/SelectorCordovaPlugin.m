@@ -445,7 +445,9 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
     return;
   }
 
-  [self dismissPopoverViewController:_popoverViewController animated:YES];
+  // Dismiss instantly: the content is laid out for the old window size, so
+  // an animated dismissal would show it clipped while fading out.
+  [self dismissPopoverViewController:_popoverViewController animated:NO];
   [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
