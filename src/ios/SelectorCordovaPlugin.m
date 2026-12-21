@@ -2,30 +2,64 @@
 
 #import <Cordova/CDVAvailability.h>
 
+// Epicollect5 fork of jasonmamy/cordova-wheel-selector-plugin (MIT).
+//
+// iOS 26 changed the toolbar metrics and gave bar buttons Liquid Glass
+// capsules: the upstream 44pt toolbar with a 180pt title item clipped the
+// trailing "Confirm" button. On iOS 26+ this file draws the actions as plain
+// capsule buttons on the sheet instead, with the title in the remaining
+// space. The layout follows CogniFit's MIT-licensed fork; colours are
+// Epicollect5's.
+//
+// The dimmed layer keeps swallowing taps on iPhone: only the buttons dismiss
+// the picker, as before.
 
-#define IS_WIDESCREEN ( fabs( ( double )[ [ UIScreen mainScreen ] bounds ].size.height - ( double )568 ) < DBL_EPSILON )
-#define IS_IPAD UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad
-#define DEVICE_ORIENTATION [UIDevice currentDevice].orientation
+#define IS_IPAD ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
 
-// UIInterfaceOrientationMask vs. UIInterfaceOrientation
-// A function like this isn't available in the API. It is derived from the enum def for
-// UIInterfaceOrientationMask.
-#define OrientationMaskSupportsOrientation(mask, orientation)   ((mask & (1 << orientation)) != 0)
+static const CGFloat kGlassHeaderHeight = 72.0f;
+static const CGFloat kGlassButtonHeight = 48.0f;
+static const CGFloat kGlassButtonMargin = 16.0f;
+static const CGFloat kGlassSheetCornerRadius = 28.0f;
+static const CGFloat kPickerHeight = 260.0f;
 
 typedef NS_ENUM(NSInteger, SelectorResultType) {
   SelectorResultTypeCanceled = 0,
   SelectorResultTypeDone = 1
 };
 
-@interface SelectorCordovaPlugin () <UIActionSheetDelegate, UIPopoverControllerDelegate, UIPickerViewDelegate, UIPickerViewDataSource>
+// The dimmed layer behind the picker on iPhone. It follows its superview's
+// size and tells when that size changes (the interface rotated), so the picker
+// is not left laid out for the old size.
+@interface SelectorModalView : UIView
+
+@property (nonatomic, copy) void (^onResize)(void);
+@property (nonatomic, assign) CGSize laidOutSize;
+
+@end
+
+@implementation SelectorModalView
+
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  CGSize size = self.bounds.size;
+  if (!CGSizeEqualToSize(self.laidOutSize, CGSizeZero) && !CGSizeEqualToSize(self.laidOutSize, size) && self.onResize) {
+    dispatch_async(dispatch_get_main_queue(), self.onResize);
+  }
+  self.laidOutSize = size;
+}
+
+@end
+
+@interface SelectorCordovaPlugin () <UIPopoverPresentationControllerDelegate, UIPickerViewDelegate, UIPickerViewDataSource>
 
 @property (nonatomic, copy) NSString* callbackId;
 @property (nonatomic, strong) NSMutableDictionary *options;
 @property (nonatomic, strong) UIPickerView *pickerView;
-@property (nonatomic, strong) UIPopoverController *popoverController;
-@property (nonatomic, strong) UIView *modalView;
+@property (nonatomic, strong) UIViewController *popoverViewController;
+@property (nonatomic, strong) SelectorModalView *modalView;
 @property (nonatomic, strong) NSArray *items;
 @property (nonatomic, strong) NSMutableDictionary *itemsSelectedIndexes;
+@property (nonatomic, assign) UIUserInterfaceStyle forcedInterfaceStyle;
 
 @end
 
@@ -37,14 +71,18 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   // NOTE: All default options are assumed to be set in JS code
   _options = [command.arguments objectAtIndex:0];
   _items = [_options objectForKey:@"displayItems"];
+  _forcedInterfaceStyle = [self resolvedInterfaceStyle];
 
   UIView *view = [self createPickerView];
+  if (@available(iOS 13.0, *)) {
+    [view setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+  }
 
   NSDictionary *defaultItems = [_options objectForKey:@"defaultItems"];
   _itemsSelectedIndexes = [@{} mutableCopy];
 
-  for (int columnIndex = 0; columnIndex < _items.count; columnIndex++) {
-    NSString *columnIndexString = [NSString stringWithFormat:@"%i", columnIndex];
+  for (NSUInteger columnIndex = 0; columnIndex < _items.count; columnIndex++) {
+    NSString *columnIndexString = [NSString stringWithFormat:@"%lu", (unsigned long)columnIndex];
     NSInteger initialValueIndex = 0;
 
     if (defaultItems) {
@@ -76,36 +114,60 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 }
 
 - (UIView *)createPickerView {
-  // Initialize container view
-  UIView *view = [[UIView alloc] initWithFrame:CGRectMake(0, [self getSafeBottomPadding], self.viewSize.width, 260 + [self getSafeBottomPadding])];
-  if (@available(iOS 13, *)) {
-      [view setBackgroundColor:[UIColor systemBackgroundColor]];
+  BOOL liquidGlass = [self usesLiquidGlass];
+  CGFloat pickerTop = liquidGlass ? kGlassHeaderHeight : 40.0f;
+  CGFloat bottomPadding = [self getSafeBottomPadding];
+
+  // Initialize container view. The picker keeps a 260pt area in total; the
+  // bottom safe area is empty space below the wheel.
+  UIView *view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.viewSize.width, pickerTop + kPickerHeight)];
+  [view setBackgroundColor:[self pickerBackgroundColor]];
+  if (liquidGlass) {
+    view.layer.cornerRadius = kGlassSheetCornerRadius;
+    view.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    view.clipsToBounds = YES;
   }
-  else if (NSFoundationVersionNumber > NSFoundationVersionNumber_iOS_6_1) {
-    [view setBackgroundColor:[UIColor colorWithRed:0.97 green:0.97 blue:0.97 alpha:1.0]];
+
+  // Initialize picker
+  _pickerView = [[UIPickerView alloc] initWithFrame:CGRectMake(0, pickerTop, self.viewSize.width, kPickerHeight - bottomPadding)];
+  [_pickerView setDelegate:self];
+  [_pickerView setBackgroundColor:[self pickerBackgroundColor]];
+  if (@available(iOS 13.0, *)) {
+    [_pickerView setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+  }
+
+  if (liquidGlass) {
+    [view addSubview:self.pickerView];
+    // Above the picker, so it does not cut the capsules' shadows.
+    [self addGlassActionsToView:view];
+    return view;
   }
 
   // Initialize toolbar
   UIToolbar *toolbar = [self createToolbar];
   [view addSubview:toolbar];
 
-  // Initialize picker
-  _pickerView = [[UIPickerView alloc] initWithFrame:CGRectMake(0, 40.0f, self.viewSize.width, 260 - [self getSafeBottomPadding])];
-  [_pickerView setShowsSelectionIndicator:YES];
-  [_pickerView setDelegate:self];
+  // The picker draws a darkened alpha-only region on the first and last 8
+  // pixels horizontally, but blurs the rest of its background. To make the
+  // whole popup appear edge-to-edge, add blurring to the remaining edges.
+  CGRect f = CGRectMake(0, toolbar.frame.origin.y, 8, view.frame.size.height - toolbar.frame.origin.y);
 
-  // iOS7 picker draws a darkened alpha-only region on the first and last 8 pixels horizontally, but blurs the rest of its background.
-  // To make the whole popup appear to be edge-to-edge, add blurring to the remaining left and right edges.
-  if (NSFoundationVersionNumber > NSFoundationVersionNumber_iOS_6_1) {
-    CGRect f = CGRectMake(0, toolbar.frame.origin.y, 8, view.frame.size.height - toolbar.frame.origin.y);
+  UIToolbar *leftEdge = [[UIToolbar alloc] initWithFrame:f];
+  leftEdge.barStyle = toolbar.barStyle;
+  leftEdge.translucent = NO;
+  leftEdge.barTintColor = toolbar.barTintColor;
+  f.origin.x = view.frame.size.width - 8;
 
-    UIToolbar *leftEdge = [[UIToolbar alloc] initWithFrame:f];
-    f.origin.x = view.frame.size.width - 8;
-
-    UIToolbar *rightEdge = [[UIToolbar alloc] initWithFrame:f];
-    [view insertSubview:leftEdge atIndex:0];
-    [view insertSubview:rightEdge atIndex:0];
+  UIToolbar *rightEdge = [[UIToolbar alloc] initWithFrame:f];
+  rightEdge.barStyle = toolbar.barStyle;
+  rightEdge.translucent = NO;
+  rightEdge.barTintColor = toolbar.barTintColor;
+  if (@available(iOS 13.0, *)) {
+    [leftEdge setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+    [rightEdge setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
   }
+  [view insertSubview:leftEdge atIndex:0];
+  [view insertSubview:rightEdge atIndex:0];
 
   [view addSubview:self.pickerView];
 
@@ -114,31 +176,43 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 
 - (UIToolbar *)createToolbar {
   UIToolbar *toolbar = [[UIToolbar alloc] initWithFrame: CGRectMake(0, 0, self.viewSize.width, 44)];
-  toolbar.barStyle = (NSFoundationVersionNumber > NSFoundationVersionNumber_iOS_6_1) ? UIBarStyleDefault : UIBarStyleBlackTranslucent;
-  NSMutableArray *buttons =[[NSMutableArray alloc] init];
+  toolbar.barStyle = [self isDarkTheme] ? UIBarStyleBlack : UIBarStyleDefault;
+  toolbar.translucent = NO;
+  toolbar.barTintColor = [self toolbarBackgroundColor];
+  toolbar.tintColor = [self toolbarActionColor];
+  if (@available(iOS 13.0, *)) {
+    [toolbar setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+  }
+  NSMutableArray *buttons = [[NSMutableArray alloc] init];
 
   // Create Cancel button
   UIBarButtonItem *cancelButton = [[UIBarButtonItem alloc] initWithTitle:[_options objectForKey:@"negativeButtonText"] style:UIBarButtonItemStylePlain target:self action:@selector(didDismissWithCancelButton:)];
   [buttons addObject:cancelButton];
 
-  // Create title label aligned to center and appropriate spacers
-  UILabel *label =[[UILabel alloc] initWithFrame:CGRectMake(0, 0, 180, 30)];
-  [label setTextAlignment:NSTextAlignmentCenter];
-  //Epicollect5: dynamic label color so the title stays readable in dark mode
-  //(was hardcoded black). iOS 13+ only; older runtimes keep legacy behavior.
-  if (@available(iOS 13.0, *)) {
-    [label setTextColor:[UIColor labelColor]];
-  } else {
-    [label setTextColor:(NSFoundationVersionNumber > NSFoundationVersionNumber_iOS_6_1) ? [UIColor blackColor] : [UIColor whiteColor]];
-  }
-  [label setFont:[UIFont boldSystemFontOfSize:[[_options objectForKey:@"fontSize"] floatValue]]];
-  [label setBackgroundColor:[UIColor clearColor]];
-  [label setText:[_options objectForKey:@"title"]];
-
-  UIBarButtonItem *labelButton = [[UIBarButtonItem alloc] initWithCustomView:label];
+  // Create title label aligned to center and appropriate spacers. The label
+  // only takes the width of its text (up to 180pt) so it cannot push the Done
+  // button off-screen.
+  NSString *title = [_options objectForKey:@"title"];
+  NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   UIBarButtonItem *flexSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-  [buttons addObject:flexSpace];
-  [buttons addObject:labelButton];
+
+  if (trimmed != nil && trimmed.length > 0) {
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    [label setTextAlignment:NSTextAlignmentCenter];
+    [label setTextColor:[self toolbarTitleColor]];
+    [label setFont:[UIFont boldSystemFontOfSize:[[_options objectForKey:@"fontSize"] floatValue]]];
+    [label setBackgroundColor:[UIColor clearColor]];
+    [label setText:trimmed];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.7;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    CGSize titleSize = [trimmed sizeWithAttributes:@{NSFontAttributeName: label.font}];
+    label.frame = CGRectMake(0, 0, MIN(180.0, ceil(titleSize.width) + 8.0), 30);
+
+    UIBarButtonItem *labelButton = [[UIBarButtonItem alloc] initWithCustomView:label];
+    [buttons addObject:flexSpace];
+    [buttons addObject:labelButton];
+  }
   [buttons addObject:flexSpace];
 
   // Create Done button
@@ -149,7 +223,76 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   return toolbar;
 }
 
+// With Liquid Glass a UIToolbar recolours what it holds, so the actions are
+// plain buttons: Cancel a glass capsule in the label colour, Done a solid
+// capsule in the brand colour.
+- (void)addGlassActionsToView:(UIView *)view {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+  if (@available(iOS 26.0, *)) {
+    CGFloat top = (kGlassHeaderHeight - kGlassButtonHeight) / 2;
+
+    UIButtonConfiguration *cancel = [UIButtonConfiguration glassButtonConfiguration];
+    cancel.baseForegroundColor = [self toolbarTitleColor];
+    UIButton *cancelButton = [self glassButtonWithConfiguration:cancel
+                                                          title:[_options objectForKey:@"negativeButtonText"]
+                                                         weight:UIFontWeightRegular
+                                                         action:@selector(didDismissWithCancelButton:)];
+    cancelButton.frame = CGRectMake(kGlassButtonMargin, top, cancelButton.frame.size.width, kGlassButtonHeight);
+
+    UIButtonConfiguration *done = [UIButtonConfiguration filledButtonConfiguration];
+    done.baseBackgroundColor = [self toolbarActionColor];
+    done.baseForegroundColor = [self doneButtonTitleColor];
+    UIButton *doneButton = [self glassButtonWithConfiguration:done
+                                                        title:[_options objectForKey:@"positiveButtonText"]
+                                                       weight:UIFontWeightSemibold
+                                                       action:@selector(didDismissWithDoneButton:)];
+    CGFloat doneWidth = doneButton.frame.size.width;
+    doneButton.frame = CGRectMake(view.frame.size.width - kGlassButtonMargin - doneWidth, top, doneWidth, kGlassButtonHeight);
+
+    NSString *title = [[_options objectForKey:@"title"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (title.length > 0) {
+      CGFloat left = CGRectGetMaxX(cancelButton.frame) + 8;
+      CGFloat titleWidth = MAX(0, CGRectGetMinX(doneButton.frame) - 8 - left);
+      if (titleWidth >= 24) {
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(left, top, titleWidth, kGlassButtonHeight)];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.textColor = [self toolbarTitleColor];
+        label.font = [UIFont boldSystemFontOfSize:[[_options objectForKey:@"fontSize"] floatValue]];
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.7;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        label.numberOfLines = 1;
+        label.userInteractionEnabled = NO;
+        label.text = title;
+        [view addSubview:label];
+      }
+    }
+
+    [view addSubview:cancelButton];
+    [view addSubview:doneButton];
+  }
+#endif
+}
+
+- (UIButton *)glassButtonWithConfiguration:(UIButtonConfiguration *)configuration title:(NSString *)title weight:(UIFontWeight)weight action:(SEL)action API_AVAILABLE(ios(15.0)) {
+  configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+  configuration.contentInsets = NSDirectionalEdgeInsetsMake(0, 20, 0, 20);
+  NSDictionary *attributes = @{ NSFontAttributeName: [UIFont systemFontOfSize:17 weight:weight] };
+  configuration.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:attributes];
+
+  UIButton *button = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+  [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+  [button sizeToFit];
+  return button;
+}
+
 - (void)sendResultsFromPickerView:(UIPickerView *)pickerView resultType:(SelectorResultType)resultType {
+  // A programmatic dismissal can be followed by the presentation delegate;
+  // the result must only be sent once.
+  if (_callbackId == nil) {
+    return;
+  }
+
   CDVPluginResult *pluginResult;
 
   if (resultType == SelectorResultTypeDone) {
@@ -183,30 +326,38 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 
 #pragma mark - Show picker
 
-- (void)presentModalViewForView:(UIView *)view {
-  [[NSNotificationCenter defaultCenter] addObserver:self
-                                           selector:@selector(didRotate:)
-                                               name:UIApplicationWillChangeStatusBarOrientationNotification
-                                             object:nil];
+- (void)presentModalViewForView:(UIView *)pickerView {
+  CGRect viewFrame = CGRectMake(0, 0, self.viewSize.width, self.viewSize.height);
+  CGRect pickerViewFrame = CGRectMake(0, viewFrame.size.height, pickerView.frame.size.width, pickerView.frame.size.height);
+  pickerView.frame = pickerViewFrame;
 
-  CGRect viewFrame = CGRectMake(0, [self getSafeBottomPadding], self.viewSize.width, self.viewSize.height);
-  [view setFrame:CGRectMake(0, viewFrame.size.height, viewFrame.size.width, 260 + [self getSafeBottomPadding])];
-
-  _modalView = [[UIView alloc] initWithFrame:viewFrame];
+  SelectorModalView *modalView = [[SelectorModalView alloc] initWithFrame:viewFrame];
+  modalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  __weak SelectorCordovaPlugin *weakSelf = self;
+  __weak SelectorModalView *weakModalView = modalView;
+  modalView.onResize = ^{
+    [weakSelf didRotateModalView:weakModalView];
+  };
+  _modalView = modalView;
   [_modalView setBackgroundColor:[UIColor clearColor]];
-  [_modalView addSubview:view];
+  if (@available(iOS 13.0, *)) {
+    [_modalView setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+  }
+  [_modalView addSubview:pickerView];
 
-  // Add the modal view to current controller
-  [self.webView.superview addSubview:self.modalView];
-  [self.webView.superview bringSubviewToFront:self.modalView];
+  // Add the modal view to the current controller view. Capacitor 9 sets the
+  // controller's view to the WKWebView itself, so this stays the full-screen,
+  // non-scrolling host.
+  [self.viewController.view addSubview:self.modalView];
+  [self.viewController.view bringSubviewToFront:self.modalView];
 
   // Present the view animated
   [UIView animateWithDuration:0.3
                         delay:0.0
                       options: 0
                    animations:^{
-                     [_modalView.subviews[0] setFrame: CGRectOffset(viewFrame, 0, viewFrame.size.height - (260 + [self getSafeBottomPadding]) - [self getSafeBottomPadding])];
-                     [_modalView setBackgroundColor:[UIColor colorWithWhite:0.0 alpha:0.5]];
+                     [pickerView setFrame: CGRectOffset(pickerViewFrame, 0, -pickerViewFrame.size.height)];
+                     [modalView setBackgroundColor:[UIColor colorWithWhite:0.0 alpha:0.5]];
                    }
                    completion:nil];
 }
@@ -215,38 +366,43 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   UIViewController *popoverContent = [[UIViewController alloc] initWithNibName:nil bundle:nil];
   popoverContent.view = view;
   popoverContent.preferredContentSize = view.frame.size;
+  if (@available(iOS 13.0, *)) {
+    [popoverContent setOverrideUserInterfaceStyle:_forcedInterfaceStyle];
+  }
 
-  self.popoverController = [[UIPopoverController alloc] initWithContentViewController:popoverContent];
-  self.popoverController.delegate = self;
+  popoverContent.modalPresentationStyle = UIModalPresentationPopover;
 
-  // Present the popover view non-modal with a refrence to the button pressed within the current view
-  // Display picker at the center of the view
-  CGRect sourceRect = CGRectMake(self.webView.superview.center.x, self.webView.superview.center.y, 1, 1);
-  [self.popoverController presentPopoverFromRect:sourceRect
-                                          inView:self.webView.superview
-                        permittedArrowDirections: 0
-                                        animated:YES];
+  // Display picker at the center of the view, without an arrow
+  UIPopoverPresentationController *popover = popoverContent.popoverPresentationController;
+  popover.delegate = self;
+  popover.sourceView = self.viewController.view;
+  popover.sourceRect = [self popoverSourceRectInView:self.viewController.view];
+  popover.permittedArrowDirections = 0;
+
+  self.popoverViewController = popoverContent;
+  [self.viewController presentViewController:popoverContent animated:YES completion:nil];
+}
+
+- (CGRect)popoverSourceRectInView:(UIView *)view {
+  return CGRectMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds), 1, 1);
 }
 
 # pragma mark - Dismiss picker
 
-- (void)didRotate:(NSNotification *)notification {
-  UIInterfaceOrientationMask supportedInterfaceOrientations = (UIInterfaceOrientationMask) [[UIApplication sharedApplication] supportedInterfaceOrientationsForWindow:[UIApplication sharedApplication].keyWindow];
-
-  if (OrientationMaskSupportsOrientation(supportedInterfaceOrientations, DEVICE_ORIENTATION)) {
-    if (IS_IPAD) {
-      [self dismissPopoverController:_popoverController animated:YES];
-    } else {
-      [self dismissModalView:_modalView animated:YES];
-    }
-
-    [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
+// The interface rotated while the picker was showing: cancel it, as it was
+// laid out for the old size.
+- (void)didRotateModalView:(SelectorModalView *)modalView {
+  if (modalView == nil || modalView != _modalView || _callbackId == nil) {
+    return;
   }
+
+  [self dismissModalView:modalView animated:YES];
+  [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
 - (IBAction)didDismissWithDoneButton:(id)sender {
   if (IS_IPAD) {
-    [self dismissPopoverController:_popoverController animated:YES];
+    [self dismissPopoverViewController:_popoverViewController animated:YES];
   } else {
     [self dismissModalView:_modalView animated:YES];
   }
@@ -256,7 +412,7 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 
 - (IBAction)didDismissWithCancelButton:(id)sender {
   if (IS_IPAD) {
-    [self dismissPopoverController:_popoverController animated:YES];
+    [self dismissPopoverViewController:_popoverViewController animated:YES];
   } else {
     [self dismissModalView:_modalView animated:YES];
   }
@@ -264,16 +420,37 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
-- (void)popoverControllerDidDismissPopover:(UIPopoverController *)popoverController {
+#pragma mark - UIPopoverPresentationControllerDelegate
+
+// Tapped outside the popover. The iPhone dimmed backdrop is deliberately not
+// dismissible and has no gesture.
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+  _popoverViewController = nil;
   [self sendResultsFromPickerView:_pickerView resultType:SelectorResultTypeCanceled];
 }
 
-- (void)dismissPopoverController:(UIPopoverController *)popoverController animated:(Boolean)animated {
-  [popoverController dismissPopoverAnimated:animated];
+// Keep the popover in a compact width (Split View, Slide Over) instead of
+// turning it into a sheet.
+- (UIModalPresentationStyle)adaptivePresentationStyleForPresentationController:(UIPresentationController *)controller traitCollection:(UITraitCollection *)traitCollection {
+  return UIModalPresentationNone;
 }
 
-- (void)dismissModalView:(UIView *)modalView animated:(Boolean)animated {
-  [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationWillChangeStatusBarOrientationNotification object:nil];
+// Keep the popover centred when the interface rotates.
+- (void)popoverPresentationController:(UIPopoverPresentationController *)popoverPresentationController willRepositionPopoverToRect:(inout CGRect *)rect inView:(inout UIView *__autoreleasing *)view {
+  *rect = [self popoverSourceRectInView:*view];
+}
+
+- (void)dismissPopoverViewController:(UIViewController *)popoverViewController animated:(BOOL)animated {
+  [popoverViewController dismissViewControllerAnimated:animated completion:nil];
+  if (popoverViewController == _popoverViewController) {
+    _popoverViewController = nil;
+  }
+}
+
+- (void)dismissModalView:(UIView *)modalView animated:(BOOL)animated {
+  if ([modalView isKindOfClass:[SelectorModalView class]]) {
+    ((SelectorModalView *)modalView).onResize = nil;
+  }
 
   // Hide the view animated
   [UIView animateWithDuration:0.3
@@ -281,18 +458,17 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
                       options: 0
                    animations:^{
                      CGRect viewFrame = CGRectMake(0, 0, self.viewSize.width, self.viewSize.height);
-                     [_modalView.subviews[0] setFrame: CGRectOffset(viewFrame, 0, viewFrame.size.height)];
-                     [_modalView setBackgroundColor:[UIColor clearColor]];
+                     [modalView.subviews.firstObject setFrame: CGRectOffset(viewFrame, 0, viewFrame.size.height)];
+                     [modalView setBackgroundColor:[UIColor clearColor]];
                    }
                    completion:^(BOOL finished) {
-                     [_modalView removeFromSuperview];
+                     [modalView removeFromSuperview];
                    }];
 }
 
 #pragma mark - UIPickerViewDelegate
 
 - (void)pickerView:(UIPickerView *)pickerView didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
-  // The parameters named row and component represents what was selected.
   NSString* key = [NSString stringWithFormat:@"%li", (long)component];
   [_itemsSelectedIndexes setValue:@(row) forKey:key];
 }
@@ -302,14 +478,10 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
   if (!pickerLabel) {
     pickerLabel = [[UILabel alloc] init];
     pickerLabel.font = [UIFont fontWithName:@"SourceSansPro-Semibold" size:[[_options objectForKey:@"fontSize"] floatValue]];
-    pickerLabel.textAlignment=NSTextAlignmentCenter;
+    pickerLabel.textAlignment = NSTextAlignmentCenter;
+    pickerLabel.backgroundColor = [UIColor clearColor];
   }
-  //Epicollect5: dynamic row color so values stay readable in dark mode
-  //(custom views keep their color; default black vanishes on dark).
-  //Applied on every call so reused views refresh too.
-  if (@available(iOS 13.0, *)) {
-    pickerLabel.textColor = [UIColor labelColor];
-  }
+  pickerLabel.textColor = [self pickerTextColor];
   [pickerLabel setText:_items[component][row]];
   return pickerLabel;
 }
@@ -327,50 +499,114 @@ typedef NS_ENUM(NSInteger, SelectorResultType) {
 }
 
 - (CGFloat)pickerView:(UIPickerView *)pickerView widthForComponent:(NSInteger)component {
-  if (self.items.count >= 2) {
-    return (pickerView.frame.size.width) / self.items.count;
+  if (_items.count >= 2) {
+    return (pickerView.frame.size.width) / _items.count;
   } else {
     return pickerView.frame.size.width - 20;
   }
 }
 
-#pragma mark - Uitilities
+#pragma mark - Utilities
 
 - (CGSize)viewSize {
   if (IS_IPAD) {
     return CGSizeMake(500, 320);
   }
 
-#if defined(__IPHONE_8_0)
-  if (floor(NSFoundationVersionNumber) <= NSFoundationVersionNumber_iOS_7_1) {
-    //iOS 7.1 or earlier
-    if ([self isViewPortrait])
-      return CGSizeMake(320 , IS_WIDESCREEN ? 568 : 480);
-    return CGSizeMake(IS_WIDESCREEN ? 568 : 480, 320);
-  } else {
-    //iOS 8 or later
-    return [[UIScreen mainScreen] bounds].size;
+  // The controller's view fills the app's window. Capacitor 9 sets it to the
+  // WKWebView itself.
+  CGSize size = self.viewController.view.bounds.size;
+  if (size.width <= 0 || size.height <= 0) {
+    UIWindow *window = self.viewController.view.window;
+    if (window) {
+      size = window.bounds.size;
+    }
   }
-#else
-  if ([self isViewPortrait]) {
-    return CGSizeMake(320 , IS_WIDESCREEN ? 568 : 480);
+  if (size.width <= 0 || size.height <= 0) {
+    size = [[UIScreen mainScreen] bounds].size;
   }
-  return CGSizeMake(IS_WIDESCREEN ? 568 : 480, 320);
-#endif
+  return size;
 }
 
 - (CGFloat) getSafeBottomPadding {
-    CGFloat bottomPadding = 0.0f;
-    if (@available(iOS 11.0, *)) {
-        UIWindow *window = UIApplication.sharedApplication.keyWindow;
-        bottomPadding = window.safeAreaInsets.bottom;
-    }
-
-    return bottomPadding;
+  UIWindow *window = self.viewController.view.window;
+  if (window) {
+    return window.safeAreaInsets.bottom;
+  }
+  return self.viewController.view.safeAreaInsets.bottom;
 }
 
-- (BOOL)isViewPortrait {
-  return UIInterfaceOrientationIsPortrait([UIApplication sharedApplication].statusBarOrientation);
+- (BOOL)usesLiquidGlass {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+  if (@available(iOS 26.0, *)) {
+    // An app that opts out of the new design (UIDesignRequiresCompatibility)
+    // keeps the old toolbar.
+    return ![[[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"] boolValue];
+  }
+#endif
+  return NO;
+}
+
+- (BOOL)isDarkTheme {
+  NSString *theme = (NSString *)[_options objectForKey:@"theme"];
+  if ([theme isEqualToString:@"light"]) {
+    return NO;
+  }
+  if ([theme isEqualToString:@"dark"]) {
+    return YES;
+  }
+  if (_forcedInterfaceStyle == UIUserInterfaceStyleDark) {
+    return YES;
+  }
+  if (_forcedInterfaceStyle == UIUserInterfaceStyleLight) {
+    return NO;
+  }
+  return self.viewController.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+}
+
+- (UIUserInterfaceStyle)resolvedInterfaceStyle {
+  NSString *theme = (NSString *)[_options objectForKey:@"theme"];
+  if ([theme isEqualToString:@"dark"]) {
+    return UIUserInterfaceStyleDark;
+  }
+  if ([theme isEqualToString:@"light"]) {
+    return UIUserInterfaceStyleLight;
+  }
+  return UIUserInterfaceStyleUnspecified;
+}
+
+- (UIColor *)pickerBackgroundColor {
+  return [UIColor systemBackgroundColor];
+}
+
+- (UIColor *)pickerTextColor {
+  return [UIColor labelColor];
+}
+
+- (UIColor *)toolbarBackgroundColor {
+  return [UIColor systemBackgroundColor];
+}
+
+- (UIColor *)toolbarTitleColor {
+  return [UIColor labelColor];
+}
+
+- (UIColor *)toolbarActionColor {
+  if ([self isDarkTheme]) {
+    // Lighter brand purple for dark surfaces (same hue family).
+    return [UIColor colorWithRed:179/255.0 green:157/255.0 blue:219/255.0 alpha:1.0];
+  }
+
+  return [UIColor colorWithRed:103/255.0 green:60/255.0 blue:144/255.0 alpha:1.0];
+}
+
+- (UIColor *)doneButtonTitleColor {
+  if ([self isDarkTheme]) {
+    // Light purple capsule: ink text keeps the contrast readable.
+    return [UIColor colorWithRed:28/255.0 green:28/255.0 blue:30/255.0 alpha:1.0];
+  }
+
+  return [UIColor whiteColor];
 }
 
 @end
