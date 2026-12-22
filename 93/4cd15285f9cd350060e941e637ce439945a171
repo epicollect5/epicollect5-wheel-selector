@@ -1,0 +1,14 @@
+src/ios/SelectorCordovaPlugin.m
+  h_2231ff2aa93473 448-450
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "934cd15285f9cd350060e941e637ce439945a171",
+  "prompts": {},
+  "humans": {
+    "h_2231ff2aa93473": {
+      "author": "Mirko <mirko.menegazzo@gmail.com>"
+    }
+  }
+}
